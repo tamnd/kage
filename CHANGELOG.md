@@ -4,6 +4,15 @@ All notable changes to kage are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/), and the project aims to follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `kage clone --cookie` sends cookies with every request the crawl makes, so a site behind a login or a region/cookie wall can be cloned.
+  The cookies are attached to all four request paths: the Chrome page navigations (seeded into the browser before the first load), the asset downloads, and the `robots.txt` and `sitemap.xml` fetches — so the authenticated session is consistent across the whole run rather than only the pages.
+  Pass a single `name=value` pair, repeat the flag for several cookies, or paste a whole `Cookie` header straight from the browser's devtools in one value (`--cookie "session=abc; theme=dark"`).
+  On the HTTP fetches the cookie is only ever sent to the exact seed host (https-only when the seed is https), checked per request and on every redirect hop, so `--all-asset-hosts`, a same-domain CDN host, and an off-domain sitemap cannot leak a session cookie to another host; in Chrome it is seeded as a domain cookie for the seed host.
+
 ## [0.3.12] - 2026-08-10
 
 ### Added

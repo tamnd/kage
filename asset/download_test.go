@@ -51,6 +51,45 @@ func TestGetRetriesTransientThenSucceeds(t *testing.T) {
 	}
 }
 
+func TestGetSendsCookieHeader(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Cookie")
+		w.Header().Set("Content-Type", "text/css")
+		_, _ = w.Write([]byte("body{}"))
+	}))
+	defer srv.Close()
+
+	d := NewDownloader("kage-test", 5*time.Second, 0)
+	d.Cookie = "session=abc; theme=dark"
+	d.CookieHost = "127.0.0.1"
+	u, _ := url.Parse(srv.URL + "/style.css")
+	if _, err := d.Get(context.Background(), u, ""); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got != "session=abc; theme=dark" {
+		t.Errorf("Cookie header = %q; want %q", got, "session=abc; theme=dark")
+	}
+}
+
+func TestGetSendsNoCookieByDefault(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Cookie")
+		_, _ = w.Write([]byte("x"))
+	}))
+	defer srv.Close()
+
+	d := NewDownloader("kage-test", 5*time.Second, 0)
+	u, _ := url.Parse(srv.URL + "/x.png")
+	if _, err := d.Get(context.Background(), u, ""); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got != "" {
+		t.Errorf("expected no Cookie header, got %q", got)
+	}
+}
+
 func TestGetDoesNotRetryPermanent(t *testing.T) {
 	var hits int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -171,5 +210,52 @@ func TestTransientClassification(t *testing.T) {
 	}
 	if transient(context.Canceled) {
 		t.Error("context.Canceled should not be transient")
+	}
+}
+
+// A session cookie must not ride along to a third-party asset host, which is
+// exactly what --all-asset-hosts would otherwise cause.
+func TestGetWithholdsCookieOffHost(t *testing.T) {
+	var got string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got = r.Header.Get("Cookie")
+		_, _ = w.Write([]byte("x"))
+	}))
+	defer srv.Close()
+
+	d := NewDownloader("kage-test", 5*time.Second, 0)
+	d.Cookie = "session=abc"
+	d.CookieHost = "example.com" // the test server is 127.0.0.1: off-scope
+	u, _ := url.Parse(srv.URL + "/x.png")
+	if _, err := d.Get(context.Background(), u, ""); err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got != "" {
+		t.Errorf("off-host asset received Cookie %q; want none", got)
+	}
+}
+
+func TestCookieAppliesScope(t *testing.T) {
+	d := &Downloader{Cookie: "s=1", CookieHost: "example.com", CookieSecure: true}
+	cases := map[string]bool{
+		"https://example.com/a.css":      true,
+		"https://cdn.example.com/a.css":  false, // subdomain: still not the seed host
+		"https://EXAMPLE.com/a.css":      true,  // host case is not significant
+		"http://example.com/a.css":       false, // secure cookie, plaintext
+		"https://notexample.com/a.css":   false,
+		"https://example.com.evil.test/": false,
+		"https://other.test/a.css":       false,
+	}
+	for raw, want := range cases {
+		u, _ := url.Parse(raw)
+		if got := d.cookieApplies(u); got != want {
+			t.Errorf("cookieApplies(%q) = %v; want %v", raw, got, want)
+		}
+	}
+	// No scope configured: the cookie goes nowhere rather than everywhere.
+	d.CookieHost = ""
+	u, _ := url.Parse("https://example.com/a.css")
+	if d.cookieApplies(u) {
+		t.Error("cookieApplies with no CookieHost = true; want false")
 	}
 }

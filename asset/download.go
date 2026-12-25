@@ -18,14 +18,23 @@ import (
 type Downloader struct {
 	Client    *http.Client
 	UserAgent string
-	MaxBytes  int64 // per-asset cap; 0 = unlimited
-	Retries   int   // extra attempts for a transient failure (0 = try once)
+	Cookie    string // value for the Cookie request header; empty sends none
+	// CookieHost is the exact host Cookie may be sent to — not its subdomains,
+	// not its parent, not a sibling. It must be set for Cookie to be sent at
+	// all: a session cookie must never ride along to a third-party asset host
+	// just because --all-asset-hosts localized it, and a same-domain CDN host
+	// is still a different host from the one the cookie was supplied for.
+	CookieHost string
+	// CookieSecure restricts Cookie to https requests (and strips it from a
+	// redirect that downgrades to http), mirroring a Secure browser cookie.
+	CookieSecure bool
+	MaxBytes     int64 // per-asset cap; 0 = unlimited
+	Retries      int   // extra attempts for a transient failure (0 = try once)
 }
 
 // NewDownloader builds a Downloader with a sane client and the given timeout.
 func NewDownloader(userAgent string, timeout time.Duration, maxBytes int64) *Downloader {
-	return &Downloader{
-		Client:    &http.Client{Timeout: timeout},
+	d := &Downloader{
 		UserAgent: userAgent,
 		MaxBytes:  maxBytes,
 		// A few sites (and the bot-protection in front of them) reject the first
@@ -33,6 +42,38 @@ func NewDownloader(userAgent string, timeout time.Duration, maxBytes int64) *Dow
 		// transient failures a couple of extra tries before giving up.
 		Retries: 3,
 	}
+	d.Client = &http.Client{
+		Timeout: timeout,
+		// Re-check the cookie's own scope on every redirect hop rather than
+		// relying on Go's header-forwarding rules, which pass a manually set
+		// Cookie header to subdomains and across an https->http downgrade.
+		// The asset itself is still fetched; only the credential is dropped.
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if !d.cookieApplies(req.URL) {
+				req.Header.Del("Cookie")
+			}
+			return nil
+		},
+	}
+	return d
+}
+
+// cookieApplies reports whether the configured cookie may be sent to u: the
+// host must be exactly CookieHost, and a secure cookie only travels over
+// https. With no CookieHost the cookie goes nowhere.
+func (d *Downloader) cookieApplies(u *url.URL) bool {
+	scope := strings.TrimSuffix(strings.ToLower(d.CookieHost), ".")
+	if scope == "" {
+		return false
+	}
+	if d.CookieSecure && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	return host == scope
 }
 
 // Result is a downloaded asset.
@@ -104,6 +145,9 @@ func (d *Downloader) try(ctx context.Context, u *url.URL, referer string) (*Resu
 	}
 	if d.UserAgent != "" {
 		req.Header.Set("User-Agent", d.UserAgent)
+	}
+	if d.Cookie != "" && d.cookieApplies(u) {
+		req.Header.Set("Cookie", d.Cookie)
 	}
 	if referer != "" {
 		req.Header.Set("Referer", referer)
