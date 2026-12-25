@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/xml"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -21,13 +22,16 @@ type sitemapEntry struct {
 
 // fetchSitemap downloads and parses one sitemap, returning page locations and,
 // for a sitemap index, the child sitemap URLs.
-func fetchSitemap(ctx context.Context, client *http.Client, ua, sitemapURL string) (locs, children []string) {
+func fetchSitemap(ctx context.Context, client *http.Client, ua, cookie, sitemapURL string) (locs, children []string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sitemapURL, nil)
 	if err != nil {
 		return nil, nil
 	}
 	if ua != "" {
 		req.Header.Set("User-Agent", ua)
+	}
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -57,7 +61,10 @@ func fetchSitemap(ctx context.Context, client *http.Client, ua, sitemapURL strin
 
 // collectSitemaps walks a set of seed sitemap URLs (following index files one
 // level deep) and returns all discovered page locations, bounded by a deadline.
-func collectSitemaps(ctx context.Context, client *http.Client, ua string, seeds []string) []string {
+// cookieFor decides, per sitemap URL, whether the session cookie may be sent
+// there: robots.txt can advertise a sitemap on another host, and that host
+// must not receive the seed's credential.
+func collectSitemaps(ctx context.Context, client *http.Client, ua string, cookieFor func(*url.URL) string, seeds []string) []string {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
@@ -71,7 +78,11 @@ func collectSitemaps(ctx context.Context, client *http.Client, ua string, seeds 
 			continue
 		}
 		seen[sm] = true
-		locs, children := fetchSitemap(ctx, client, ua, sm)
+		cookie := ""
+		if u, err := url.Parse(sm); err == nil && cookieFor != nil {
+			cookie = cookieFor(u)
+		}
+		locs, children := fetchSitemap(ctx, client, ua, cookie, sm)
 		out = append(out, locs...)
 		for _, c := range children {
 			if !seen[c] {

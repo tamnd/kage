@@ -74,14 +74,19 @@ func New(seed *url.URL, cfg Config, logf Logf) *Cloner {
 	}
 	host := seed.Hostname()
 	outRoot := cfg.HostDir(host)
-	return &Cloner{
+	httpC := &http.Client{Timeout: cfg.Timeout}
+	dl := asset.NewDownloader(cfg.UserAgent, cfg.Timeout, cfg.MaxAssetBytes)
+	dl.Cookie = cfg.CookieHeader()
+	dl.CookieHost = host
+	dl.CookieSecure = seed.Scheme == "https"
+	c := &Cloner{
 		cfg:         cfg,
 		seed:        seed,
 		seedHost:    host,
 		outRoot:     outRoot,
 		statePth:    filepath.Join(outRoot, cfg.Reserved, "state.json"),
-		dl:          asset.NewDownloader(cfg.UserAgent, cfg.Timeout, cfg.MaxAssetBytes),
-		httpC:       &http.Client{Timeout: cfg.Timeout},
+		dl:          dl,
+		httpC:       httpC,
 		robots:      robots.AllowAll(),
 		front:       newFrontier(),
 		logf:        logf,
@@ -90,6 +95,20 @@ func New(seed *url.URL, cfg Config, logf Logf) *Cloner {
 		pageJobs:    make(chan pageItem),
 		assetJobs:   make(chan assetItem),
 	}
+	// The robots/sitemap client carries the session cookie, so re-check its
+	// scope on every redirect hop rather than relying on Go's
+	// header-forwarding rules, which pass a manually set Cookie header to
+	// subdomains and across an https->http downgrade. The fetch still follows.
+	httpC.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if c.cookieHeaderFor(req.URL) == "" {
+			req.Header.Del("Cookie")
+		}
+		return nil
+	}
+	return c
 }
 
 // Snapshot returns the current progress, for a CLI ticker.
@@ -145,6 +164,7 @@ func (c *Cloner) Run(ctx context.Context) (Result, error) {
 		Scroll:        c.cfg.Scroll,
 		ChromeBin:     c.cfg.ChromeBin,
 		ControlURL:    c.cfg.ControlURL,
+		Cookies:       c.browserCookies(),
 	})
 	defer func() { _ = c.pool.Close() }()
 
@@ -221,6 +241,9 @@ func (c *Cloner) loadRobots(ctx context.Context) {
 		return
 	}
 	req.Header.Set("User-Agent", c.cfg.UserAgent)
+	if h := c.cookieHeaderFor(req.URL); h != "" {
+		req.Header.Set("Cookie", h)
+	}
 	resp, err := c.httpC.Do(req)
 	if err != nil {
 		return
@@ -254,7 +277,7 @@ func (c *Cloner) setupCrawlDelayLimiter() {
 func (c *Cloner) seedSitemaps(ctx context.Context) {
 	seeds := append([]string{}, c.robots.Sitemaps...)
 	seeds = append(seeds, c.seed.Scheme+"://"+c.seed.Host+"/sitemap.xml")
-	locs := collectSitemaps(ctx, c.httpC, c.cfg.UserAgent, seeds)
+	locs := collectSitemaps(ctx, c.httpC, c.cfg.UserAgent, c.cookieHeaderFor, seeds)
 	added := 0
 	for _, loc := range locs {
 		u, err := urlx.Normalize(c.seed, loc)
@@ -593,6 +616,38 @@ func (c *Cloner) enqueuePage(ctx context.Context, u *url.URL, depth int) bool {
 		}
 	}()
 	return true
+}
+
+// browserCookies maps the configured cookies to Chrome cookies scoped to the
+// seed host (and its subdomains), so gated pages render as the authenticated
+// user. It returns nil when no cookies are set, leaving Chrome's jar untouched.
+func (c *Cloner) browserCookies() []browser.Cookie {
+	if len(c.cfg.Cookies) == 0 {
+		return nil
+	}
+	out := make([]browser.Cookie, 0, len(c.cfg.Cookies))
+	for _, ck := range c.cfg.Cookies {
+		out = append(out, browser.Cookie{Name: ck.Name, Value: ck.Value, Domain: c.seedHost, Secure: c.seed.Scheme == "https"})
+	}
+	return out
+}
+
+// cookieHeaderFor returns the Cookie header value to send to u, or "" when u
+// is outside the cookie's scope. On the HTTP paths the scope is the exact
+// seed host, https-only when the seed is https: the user supplied the cookie
+// for that host, so a subdomain, a parent domain, and a same-registrable-
+// domain CDN all count as somewhere else. (The Chrome jar is scoped by cookie
+// domain instead, which is how a browser would treat it.) It is what keeps a
+// session cookie off an off-domain sitemap — robots.txt may advertise one on
+// another host — and off any other third-party fetch.
+func (c *Cloner) cookieHeaderFor(u *url.URL) string {
+	if !strings.EqualFold(u.Hostname(), c.seedHost) {
+		return ""
+	}
+	if c.seed.Scheme == "https" && u.Scheme != "https" {
+		return ""
+	}
+	return c.cfg.CookieHeader()
 }
 
 // wantAsset reports whether an asset should be downloaded and localized, or left
